@@ -1,0 +1,157 @@
+# GitHub Actions Workflow for Documentation Linting
+# Place this file at: .github/workflows/docs-lint.yml
+
+name: Documentation Linting
+
+on:
+  pull_request:
+    paths:
+      - 'docs/**/*.md'
+      - 'scripts/docs-lint.js'
+      - 'scripts/diagram-width-check.sh'
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - 'docs/**/*.md'
+      - 'scripts/docs-lint.js'
+      - 'scripts/diagram-width-check.sh'
+
+jobs:
+  lint-docs:
+    name: Lint Documentation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run documentation structure linter
+        run: node scripts/docs-lint.js
+
+      - name: Make diagram checker executable
+        run: chmod +x scripts/diagram-width-check.sh
+
+      - name: Run diagram width checker
+        run: ./scripts/diagram-width-check.sh
+
+      - name: Check for hardcoded pricing
+        run: |
+          echo "Checking for hardcoded prices outside pricing documentation..."
+          HARDCODED=$(grep -r '\$[0-9]\+\.[0-9]\+' docs/haiku-docs/ --include="*.md" | \
+                      grep -v "pricing.md" | \
+                      grep -v "token-economics.md" | \
+                      grep -v "```" || true)
+          if [ -n "$HARDCODED" ]; then
+            echo "❌ Found hardcoded prices that should reference pricing.md:"
+            echo "$HARDCODED"
+            exit 1
+          else
+            echo "✅ No hardcoded prices found"
+          fi
+
+      - name: Check for .md extensions in links
+        run: |
+          echo "Checking for .md extensions in relative links..."
+          MD_LINKS=$(grep -r '](.*\.md)' docs/haiku-docs/ --include="*.md" | \
+                     grep -v 'http' || true)
+          if [ -n "$MD_LINKS" ]; then
+            echo "❌ Found .md extensions in links (should be extension-less):"
+            echo "$MD_LINKS"
+            exit 1
+          else
+            echo "✅ No .md extensions in relative links"
+          fi
+
+      - name: Verify front matter presence
+        run: |
+          echo "Checking all markdown files have YAML front matter..."
+          MISSING_FRONTMATTER=""
+          for file in docs/haiku-docs/**/*.md; do
+            if [ -f "$file" ] && ! head -1 "$file" | grep -q "^---$"; then
+              MISSING_FRONTMATTER="${MISSING_FRONTMATTER}\n${file}"
+            fi
+          done
+          if [ -n "$MISSING_FRONTMATTER" ]; then
+            echo "❌ Files missing front matter:"
+            echo -e "$MISSING_FRONTMATTER"
+            exit 1
+          else
+            echo "✅ All files have front matter"
+          fi
+
+      - name: Summary
+        if: success()
+        run: |
+          echo "✅ All documentation checks passed!"
+          echo ""
+          echo "✓ Structure lint passed"
+          echo "✓ Diagram width check passed"
+          echo "✓ No hardcoded pricing"
+          echo "✓ No .md extensions in links"
+          echo "✓ All files have front matter"
+
+  # Optional: Check for broken internal links
+  check-links:
+    name: Check Internal Links
+    runs-on: ubuntu-latest
+    # Only run on pushes to main/master, not on every PR (can be slow)
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract all internal links
+        id: extract-links
+        run: |
+          echo "Extracting internal links..."
+          grep -roh ']\([^)]*\)' docs/haiku-docs/ --include="*.md" | \
+          grep -v 'http' | \
+          sed 's/](\(.*\))/\1/' | \
+          sort | uniq > /tmp/links.txt
+          cat /tmp/links.txt
+
+      - name: Verify links point to existing files
+        run: |
+          echo "Verifying internal links..."
+          BROKEN_LINKS=""
+          while IFS= read -r link; do
+            # Skip anchors and empty links
+            if [[ "$link" == "#"* ]] || [[ -z "$link" ]]; then
+              continue
+            fi
+
+            # Remove anchor from link
+            link_path="${link%%#*}"
+
+            # Check if it's a relative link
+            if [[ ! "$link_path" == /* ]]; then
+              # Construct possible file paths (with and without .md)
+              if [ ! -f "docs/haiku-docs/${link_path}" ] && \
+                 [ ! -f "docs/haiku-docs/${link_path}.md" ] && \
+                 [ ! -d "docs/haiku-docs/${link_path}" ]; then
+                BROKEN_LINKS="${BROKEN_LINKS}\n${link_path}"
+              fi
+            fi
+          done < /tmp/links.txt
+
+          if [ -n "$BROKEN_LINKS" ]; then
+            echo "⚠️  Warning: Potentially broken internal links found:"
+            echo -e "$BROKEN_LINKS"
+            echo ""
+            echo "Please verify these links are correct."
+            # Don't fail the build, just warn
+          else
+            echo "✅ All internal links appear valid"
+          fi
+
+# Note: You can add this workflow to require passing before merge
+# by going to: Settings > Branches > Branch protection rules
+# and checking "Require status checks to pass before merging"
